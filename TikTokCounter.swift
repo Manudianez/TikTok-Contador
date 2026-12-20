@@ -124,6 +124,120 @@ private enum QueryResult: Sendable {
     }
 }
 
+
+struct SavedProfile: Codable, Identifiable, Sendable {
+    let handle: String
+    var follows: Bool
+    var id: String { handle.lowercased() }
+    var label: String { "@\(handle)" }
+
+    static func from(_ input: String) -> SavedProfile? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: String
+        if value.hasPrefix("@") {
+            candidate = String(value.dropFirst())
+        } else if let url = URL(string: value),
+                  let host = url.host?.lowercased(),
+                  ["tiktok.com", "www.tiktok.com", "m.tiktok.com"].contains(host) {
+            let first = url.path.split(separator: "/").first.map(String.init) ?? ""
+            guard first.hasPrefix("@") else { return nil }
+            candidate = String(first.dropFirst())
+        } else {
+            candidate = value
+        }
+        guard candidate.range(of: #"^[A-Za-z0-9_.]{1,24}$"#, options: .regularExpression) != nil else { return nil }
+        return SavedProfile(handle: candidate, follows: true)
+    }
+}
+
+struct ProfileStats: Codable, Sendable {
+    let followerCount: Int
+    let followingCount: Int
+    let heartCount: Int
+    let videoCount: Int
+    let nickname: String
+    let verified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case followerCount = "follower_count"
+        case followingCount = "following_count"
+        case heartCount = "heart_count"
+        case videoCount = "video_count"
+        case nickname, verified
+    }
+
+    var isValid: Bool {
+        followerCount >= 0 && followingCount >= 0 && heartCount >= 0 && videoCount >= 0
+    }
+}
+
+private struct ProfileResponse: Decodable {
+    let uniqueID: String
+    let stats: ProfileStats
+
+    enum CodingKeys: String, CodingKey { case uniqueID = "unique_id" }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        uniqueID = try container.decode(String.self, forKey: .uniqueID)
+        stats = try ProfileStats(from: decoder)
+    }
+}
+
+struct ProfileHistoryPoint: Codable, Identifiable, Sendable {
+    let id: UUID
+    let date: Date
+    let followers: Int
+
+    init(date: Date, followers: Int) {
+        id = UUID()
+        self.date = date
+        self.followers = followers
+    }
+}
+
+struct ProfileSnapshot: Codable, Sendable {
+    var stats: ProfileStats?
+    var lastSuccess: Date?
+    var lastAttempt: Date
+    var error: String?
+    var history: [ProfileHistoryPoint] = []
+}
+
+private enum ProfileQueryResult: Sendable {
+    case success(ProfileStats)
+    case failure(String)
+
+    static func fetch(_ profile: SavedProfile) -> Self {
+        let cli = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/TikTok Contador/tt")
+        guard FileManager.default.isExecutableFile(atPath: cli.path) else {
+            return .failure("Falta instalar tt. Consulta el README.")
+        }
+        let process = Process()
+        process.executableURL = cli
+        process.arguments = ["user", profile.handle, "--output", "json", "--quiet", "--no-cache", "--timeout", "20s", "--retries", "0"]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return .failure("No se pudo iniciar la consulta del perfil.")
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            return .failure("No se pudo consultar el perfil. Comprueba que sea público.")
+        }
+        guard let rows = try? JSONDecoder().decode([ProfileResponse].self, from: data),
+              let row = rows.first, row.stats.isValid else {
+            return .failure("TikTok no devolvió estadísticas válidas.")
+        }
+        return .success(row.stats)
+    }
+}
+
 @MainActor
 final class DashboardModel: ObservableObject {
     @Published private(set) var videos: [SavedVideo]
@@ -132,6 +246,13 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var isMonitoring = false
     @Published private(set) var activeQueries: Set<String> = []
     @Published private(set) var snapshots: [String: VideoSnapshot]
+    @Published private(set) var selectedMode = "videos"
+    @Published private(set) var profiles: [SavedProfile] = []
+    @Published private(set) var selectedProfileID = ""
+    @Published private(set) var profileSnapshots: [String: ProfileSnapshot] = [:]
+    @Published private(set) var activeProfileQueries: Set<String> = []
+    @Published var profileInput = ""
+    @Published private(set) var profileInputError: String?
     @Published var link = ""
     @Published private(set) var linkError: String?
     private var monitorTask: Task<Void, Never>?
@@ -146,8 +267,111 @@ final class DashboardModel: ObservableObject {
         selectedID = loadedVideos.first(where: { $0.id == lastSelection })?.id ?? loadedVideos.first?.id ?? ""
         let storedInterval = defaults.integer(forKey: "monitorIntervalMinutes")
         intervalMinutes = [15, 30, 60].contains(storedInterval) ? storedInterval : 60
+        let storedMode = defaults.string(forKey: "tiktokCounterMode")
+        selectedMode = ["videos", "profiles"].contains(storedMode ?? "") ? storedMode! : "videos"
         snapshots = defaults.data(forKey: "tiktokVideoSnapshots")
             .flatMap { try? JSONDecoder().decode([String: VideoSnapshot].self, from: $0) } ?? [:]
+        profiles = defaults.data(forKey: "savedTikTokProfiles")
+            .flatMap { try? JSONDecoder().decode([SavedProfile].self, from: $0) } ?? []
+        let savedProfile = defaults.string(forKey: "selectedTikTokProfile")
+        selectedProfileID = profiles.first(where: { $0.id == savedProfile })?.id ?? profiles.first?.id ?? ""
+        profileSnapshots = defaults.data(forKey: "tiktokProfileSnapshots")
+            .flatMap { try? JSONDecoder().decode([String: ProfileSnapshot].self, from: $0) } ?? [:]
+    }
+
+    var selectedProfile: SavedProfile? { profiles.first { $0.id == selectedProfileID } }
+    var selectedProfileSnapshot: ProfileSnapshot? { profileSnapshots[selectedProfileID] }
+    var followedProfileCount: Int { profiles.filter(\.follows).count }
+
+    func selectMode(_ mode: String) {
+        selectedMode = mode
+        defaults.set(mode, forKey: "tiktokCounterMode")
+    }
+
+    func selectProfile(_ id: String) {
+        selectedProfileID = id
+        defaults.set(id, forKey: "selectedTikTokProfile")
+    }
+
+    func addProfile() {
+        guard let profile = SavedProfile.from(profileInput) else {
+            profileInputError = "Escribe un usuario o pega el enlace de un perfil público."
+            return
+        }
+        profileInput = ""
+        profileInputError = nil
+        if !profiles.contains(where: { $0.id == profile.id }) {
+            profiles.append(profile)
+            saveProfiles()
+        }
+        selectProfile(profile.id)
+        Task { await checkProfile(profile) }
+    }
+
+    func removeSelectedProfile() {
+        guard let index = profiles.firstIndex(where: { $0.id == selectedProfileID }) else { return }
+        let removed = profiles.remove(at: index)
+        profileSnapshots.removeValue(forKey: removed.id)
+        defaults.set(try? JSONEncoder().encode(profileSnapshots), forKey: "tiktokProfileSnapshots")
+        selectProfile(profiles.isEmpty ? "" : profiles[min(index, profiles.count - 1)].id)
+        saveProfiles()
+        if followedProfileCount == 0 { stopMonitoring() }
+    }
+
+    func setProfileFollowed(_ follows: Bool, for id: String) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[index].follows = follows
+        saveProfiles()
+        if followedProfileCount == 0 { stopMonitoring() }
+        if follows && isMonitoring {
+            let profile = profiles[index]
+            Task { await checkProfile(profile) }
+        }
+    }
+
+    func checkProfile(_ profile: SavedProfile) async {
+        guard activeProfileQueries.insert(profile.id).inserted else { return }
+        defer { activeProfileQueries.remove(profile.id) }
+        let result = await Task.detached(priority: .utility) {
+            ProfileQueryResult.fetch(profile)
+        }.value
+        let now = Date()
+        switch result {
+        case .success(let stats):
+            var snapshot = profileSnapshots[profile.id] ??
+                ProfileSnapshot(stats: nil, lastSuccess: nil, lastAttempt: now, error: nil)
+            if snapshot.history.last?.followers != stats.followerCount {
+                snapshot.history.append(ProfileHistoryPoint(date: now, followers: stats.followerCount))
+                if snapshot.history.count > 500 {
+                    snapshot.history.removeFirst(snapshot.history.count - 500)
+                }
+            }
+            snapshot.stats = stats
+            snapshot.lastSuccess = now
+            snapshot.lastAttempt = now
+            snapshot.error = nil
+            profileSnapshots[profile.id] = snapshot
+        case .failure(let message):
+            var snapshot = profileSnapshots[profile.id] ??
+                ProfileSnapshot(stats: nil, lastSuccess: nil, lastAttempt: now, error: nil)
+            snapshot.lastAttempt = now
+            snapshot.error = message
+            profileSnapshots[profile.id] = snapshot
+        }
+        defaults.set(try? JSONEncoder().encode(profileSnapshots), forKey: "tiktokProfileSnapshots")
+    }
+
+    private func checkFollowedProfiles() async {
+        for profile in profiles.filter(\.follows) {
+            guard !Task.isCancelled else { return }
+            if profiles.contains(where: { $0.id == profile.id && $0.follows }) {
+                await checkProfile(profile)
+            }
+        }
+    }
+
+    private func saveProfiles() {
+        defaults.set(try? JSONEncoder().encode(profiles), forKey: "savedTikTokProfiles")
     }
 
     var selectedVideo: SavedVideo? { videos.first { $0.id == selectedID } }
@@ -199,11 +423,12 @@ final class DashboardModel: ObservableObject {
     }
 
     func startMonitoring(immediately: Bool = true) {
-        guard followedCount > 0 else { return }
+        let hasTargets = selectedMode == "profiles" ? followedProfileCount > 0 : followedCount > 0
+        guard hasTargets else { return }
         monitorTask?.cancel()
         isMonitoring = true
         monitorTask = Task {
-            if immediately { await checkFollowedVideos() }
+            if immediately { await checkCurrentMode() }
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .seconds(intervalMinutes * 60))
@@ -211,9 +436,14 @@ final class DashboardModel: ObservableObject {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                await checkFollowedVideos()
+                await checkCurrentMode()
             }
         }
+    }
+
+    private func checkCurrentMode() async {
+        if selectedMode == "profiles" { await checkFollowedProfiles() }
+        else { await checkFollowedVideos() }
     }
 
     func stopMonitoring() {
@@ -281,19 +511,31 @@ struct CounterDashboard: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                videoSelector
+                Picker("Modalidad", selection: Binding(
+                    get: { model.selectedMode },
+                    set: { model.selectMode($0) }
+                )) {
+                    Text("Seguir vídeos").tag("videos")
+                    Text("Seguir perfiles").tag("profiles")
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 360)
 
-                if let video = model.selectedVideo {
-                    let counts = model.selectedSnapshot?.counts
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        metric("Reproducciones", value: counts?.playCount, symbol: "play.fill")
-                        metric("Me gusta", value: counts?.diggCount, symbol: "heart.fill")
-                        metric("Comentarios", value: counts?.commentCount, symbol: "text.bubble.fill")
-                        metric("Compartidos", value: counts?.shareCount, symbol: "arrowshape.turn.up.right.fill")
+                if model.selectedMode == "profiles" {
+                    profileDashboard
+                } else {
+                    videoSelector
+                    if let video = model.selectedVideo {
+                        let counts = model.selectedSnapshot?.counts
+                        LazyVGrid(columns: columns, spacing: 14) {
+                            metric("Reproducciones", value: counts?.playCount, symbol: "play.fill")
+                            metric("Me gusta", value: counts?.diggCount, symbol: "heart.fill")
+                            metric("Comentarios", value: counts?.commentCount, symbol: "text.bubble.fill")
+                            metric("Compartidos", value: counts?.shareCount, symbol: "arrowshape.turn.up.right.fill")
+                        }
+                        statusBlock(for: video)
+                        controls(for: video)
                     }
-
-                    statusBlock(for: video)
-                    controls(for: video)
                 }
             }
             .padding(.horizontal, 28)
@@ -312,7 +554,8 @@ struct CounterDashboard: View {
         }
         .preferredColorScheme(.dark)
         .task(id: model.selectedID) {
-            if let video = model.selectedVideo,
+            if model.selectedMode == "videos",
+               let video = model.selectedVideo,
                model.selectedSnapshot == nil {
                 await model.check(video)
             }
@@ -329,9 +572,154 @@ struct CounterDashboard: View {
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .tracking(2.4)
                 .foregroundStyle(red)
-            Text(model.selectedVideo.map { "@\($0.handle)" } ?? "Mis vídeos")
+            Text(model.selectedMode == "profiles"
+                 ? (model.selectedProfile.map { "@\($0.handle)" } ?? "Mis perfiles")
+                 : (model.selectedVideo.map { "@\($0.handle)" } ?? "Mis vídeos"))
                 .font(.system(size: 29, weight: .bold, design: .rounded))
                 .foregroundStyle(metalGradient)
+        }
+    }
+
+
+    private var profileDashboard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                if let profile = model.selectedProfile {
+                    HStack {
+                        Picker("Perfil", selection: Binding(
+                            get: { model.selectedProfileID },
+                            set: model.selectProfile
+                        )) {
+                            ForEach(model.profiles) { item in
+                                Text(item.label).tag(item.id)
+                            }
+                        }
+                        .frame(maxWidth: 300)
+                        Toggle("Seguir este perfil", isOn: Binding(
+                            get: { profile.follows },
+                            set: { model.setProfileFollowed($0, for: profile.id) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        Spacer()
+                        Button("Quitar perfil", role: .destructive, action: model.removeSelectedProfile)
+                            .buttonStyle(.bordered)
+                    }
+                }
+                HStack(spacing: 10) {
+                    TextField("Usuario o enlace del perfil de TikTok", text: $model.profileInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(model.addProfile)
+                    Button("Añadir perfil", action: model.addProfile)
+                        .buttonStyle(.bordered)
+                        .disabled(model.profileInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let error = model.profileInputError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                }
+            }
+            .padding(14)
+            .background(panelGradient.opacity(0.72), in: RoundedRectangle(cornerRadius: 13))
+            .overlay(RoundedRectangle(cornerRadius: 13).stroke(metalGradient.opacity(0.27), lineWidth: 1))
+
+            if let profile = model.selectedProfile {
+                let snapshot = model.selectedProfileSnapshot
+                let stats = snapshot?.stats
+                Text(stats?.nickname.isEmpty == false ? stats!.nickname : "@\(profile.handle)")
+                    .font(.system(size: 21, weight: .semibold, design: .rounded))
+                    .foregroundStyle(metalGradient)
+                LazyVGrid(columns: columns, spacing: 14) {
+                    metric("Seguidores", value: stats?.followerCount, symbol: "person.2.fill")
+                    metric("Siguiendo", value: stats?.followingCount, symbol: "person.fill")
+                    metric("Me gusta", value: stats?.heartCount, symbol: "heart.fill")
+                    metric("Vídeos", value: stats?.videoCount, symbol: "play.rectangle.fill")
+                }
+                VStack(alignment: .leading, spacing: 7) {
+                    if model.activeProfileQueries.contains(profile.id) {
+                        Label("Consultando perfil…", systemImage: "arrow.clockwise")
+                            .foregroundStyle(.white.opacity(0.78))
+                    } else if let error = snapshot?.error {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else if stats != nil {
+                        Label("Lectura disponible", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                    Text(lastUpdatedText(snapshot?.lastSuccess))
+                        .foregroundStyle(.white.opacity(0.65))
+                    if let points = snapshot?.history, points.count >= 2,
+                       let previous = points.dropLast().last, let current = points.last {
+                        let delta = current.followers - previous.followers
+                        Text("Cambio desde la lectura anterior: \(delta > 0 ? "+" : "")\(delta) seguidores")
+                            .foregroundStyle(delta >= 0 ? .green : .orange)
+                    }
+                    Text("Historial: \(snapshot?.history.count ?? 0) lecturas")
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .font(.system(size: 12))
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(panelGradient.opacity(0.72), in: RoundedRectangle(cornerRadius: 13))
+                .overlay(RoundedRectangle(cornerRadius: 13).stroke(metalGradient.opacity(0.27), lineWidth: 1))
+
+                HStack(spacing: 10) {
+                    Text("Consultar cada")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.66))
+                    Picker("Frecuencia", selection: Binding(
+                        get: { model.intervalMinutes },
+                        set: { model.setInterval($0) }
+                    )) {
+                        Text("15 minutos").tag(15)
+                        Text("30 minutos").tag(30)
+                        Text("60 minutos").tag(60)
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                    Button {
+                        if model.isMonitoring { model.stopMonitoring() }
+                        else { model.startMonitoring() }
+                    } label: {
+                        Label(model.isMonitoring ? "Pausar" : "Iniciar seguimiento",
+                              systemImage: model.isMonitoring ? "pause.fill" : "play.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(red)
+                    .disabled(model.followedProfileCount == 0)
+                    Button {
+                        Task { await model.checkProfile(profile) }
+                    } label: {
+                        Label(model.activeProfileQueries.contains(profile.id) ? "Consultando…" : "Consultar ahora",
+                              systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.activeProfileQueries.contains(profile.id))
+                    Spacer(minLength: 4)
+                    Button {
+                        if let url = URL(string: "https://www.tiktok.com/@\(profile.handle)") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Label("Abrir perfil", systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(red)
+                }
+                .padding(14)
+                .background(panelGradient.opacity(0.68), in: RoundedRectangle(cornerRadius: 13))
+                .overlay(RoundedRectangle(cornerRadius: 13).stroke(metalGradient.opacity(0.24), lineWidth: 1))
+            } else {
+                Text("Añade un perfil público de TikTok para seguir sus estadísticas.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .padding(18)
+            }
+        }
+        .task(id: model.selectedProfileID) {
+            if let profile = model.selectedProfile, model.selectedProfileSnapshot == nil {
+                await model.checkProfile(profile)
+            }
         }
     }
 

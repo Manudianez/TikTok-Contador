@@ -1,6 +1,6 @@
 # TikTok Contador
 
-App de macOS para consultar las reproducciones, los me gusta, los comentarios y las veces que se ha compartido un vídeo público de TikTok. Puedes guardar varios enlaces, actualizar a mano o activar el seguimiento cada 15, 30 o 60 minutos mientras la app esté abierta.
+App de macOS para seguir vídeos y perfiles públicos de TikTok. Permite consultar estadísticas de vídeos (reproducciones, me gusta, comentarios y compartidos) y perfiles (seguidores, siguiendo, me gusta acumulados y vídeos publicados), con historial de seguidores y actualizaciones cada 15, 30 o 60 minutos.
 
 ## Capturas
 
@@ -31,6 +31,6 @@ Necesitas macOS 14 o posterior y las herramientas de línea de comandos de Xcode
 
 ## Uso
 
-Pega el enlace completo de un vídeo público, con el formato `https://www.tiktok.com/@usuario/video/ID`. Selecciona el vídeo para ver sus cifras o activa el seguimiento de los vídeos que quieras actualizar periódicamente.
+La app ofrece dos modalidades: «Seguir vídeos», para consultar reproducciones, me gusta, comentarios y compartidos; y «Seguir perfiles», para consultar seguidores, siguiendo, me gusta acumulados y vídeos publicados. Puedes añadir vídeos mediante su enlace y perfiles mediante su usuario o enlace. El seguimiento automático admite intervalos de 15, 30 o 60 minutos mientras la app esté abierta. En perfiles se conserva un historial de lecturas para observar la evolución de seguidores.
 
 La lista y el último recuento disponible se guardan en tu Mac. Si TikTok limita una consulta o el vídeo deja de estar disponible, la app conserva la última lectura y muestra el error. La consulta depende de [tiktok-cli](https://github.com/tamnd/tiktok-cli), un proyecto independiente.
