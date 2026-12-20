@@ -267,6 +267,8 @@ final class DashboardModel: ObservableObject {
         selectedID = loadedVideos.first(where: { $0.id == lastSelection })?.id ?? loadedVideos.first?.id ?? ""
         let storedInterval = defaults.integer(forKey: "monitorIntervalMinutes")
         intervalMinutes = [15, 30, 60].contains(storedInterval) ? storedInterval : 60
+        let storedMode = defaults.string(forKey: "tiktokCounterMode")
+        selectedMode = ["videos", "profiles"].contains(storedMode ?? "") ? storedMode! : "videos"
         snapshots = defaults.data(forKey: "tiktokVideoSnapshots")
             .flatMap { try? JSONDecoder().decode([String: VideoSnapshot].self, from: $0) } ?? [:]
         profiles = defaults.data(forKey: "savedTikTokProfiles")
